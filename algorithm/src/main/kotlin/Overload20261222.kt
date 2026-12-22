@@ -6,41 +6,48 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.LongAdder
 
 fun main() {
     val controller = OverloadController(
-        workers = 2,
+        workers = 1,
         queueCapacity = 3
     )
 
     val startLatch = CountDownLatch(1)
+    val executed = AtomicBoolean(false)
 
     try {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-
-        val futures = (1..6).map {
-            controller.submit(deadline) {
-                startLatch.await()
-            }
+        val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        val future1 = controller.submit(deadline1) {
+            startLatch.await()
         }
 
-        check(controller.admitted.sum() == 5L)
-        check(controller.rejected.sum() == 1L)
-        check(controller.queueSize().toLong() == 3L)
+        val deadline2 = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)
+        val future2 = controller.submit(deadline2) {
+            executed.set(true)
+        }
 
+        Thread.sleep(200)
         startLatch.countDown()
+        future1.get(5, TimeUnit.SECONDS)
 
-        futures.forEach { future ->
-            try {
-                future.get(5, TimeUnit.SECONDS)
-            } catch (e: ExecutionException) {
-                check(e.cause is RejectedExecutionException)
-            }
+        try {
+            future2.get(5, TimeUnit.SECONDS)
+            error("작업 B는 만료되어야 합니다.")
+        } catch (e: ExecutionException) {
+            check(e.cause is TimeoutException)
         }
 
-        check(controller.completed.sum() == 5L)
-        check(controller.queueSize().toLong() == 0L)
+        check(controller.admitted.sum() == 2L)
+        check(controller.rejected.sum() == 0L)
+        check(controller.expired.sum() == 1L)
+        check(controller.completed.sum() == 1L)
+        check(controller.failed.sum() == 0L)
+        check(controller.queueSize() == 0)
+        check(executed.get().not())
+
     } finally {
         startLatch.countDown()
         controller.close()
