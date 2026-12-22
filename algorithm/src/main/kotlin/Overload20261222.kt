@@ -1,55 +1,82 @@
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.LongAdder
 
 fun main() {
     val controller = OverloadController(
-        workers = 1,
+        workers = 2,
         queueCapacity = 3
     )
 
+    val threadCount = 100
+    val executor = Executors.newFixedThreadPool(threadCount)
+
+    val readyLatch = CountDownLatch(threadCount)
     val startLatch = CountDownLatch(1)
-    val executed = AtomicBoolean(false)
+    val doneLatch = CountDownLatch(threadCount)
+    val workLatch = CountDownLatch(1)
+
+    val futures = ConcurrentLinkedQueue<CompletableFuture<Unit>>()
 
     try {
-        val deadline1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        val future1 = controller.submit(deadline1) {
-            startLatch.await()
+        repeat(threadCount) {
+            executor.submit {
+                readyLatch.countDown()
+
+                try {
+                    startLatch.await()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+                    val future = controller.submit(deadline) {
+                        workLatch.await()
+                    }
+
+                    futures += future
+                } finally {
+                    doneLatch.countDown()
+                }
+            }
         }
 
-        val deadline2 = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)
-        val future2 = controller.submit(deadline2) {
-            executed.set(true)
-        }
-
-        Thread.sleep(200)
+        check(readyLatch.await(5, TimeUnit.SECONDS))
         startLatch.countDown()
-        future1.get(5, TimeUnit.SECONDS)
+        check(doneLatch.await(5, TimeUnit.SECONDS))
 
-        try {
-            future2.get(5, TimeUnit.SECONDS)
-            error("작업 B는 만료되어야 합니다.")
-        } catch (e: ExecutionException) {
-            check(e.cause is TimeoutException)
+        check(futures.size == 100)
+        check(controller.admitted.sum() == 5L)
+        check(controller.rejected.sum() == 95L)
+        check(controller.completed.sum() == 0L)
+        check(controller.queueSize() == 3)
+
+        workLatch.countDown()
+
+        var rejectedCount = 0
+
+        futures.forEach { future ->
+            try {
+                future.get(5, TimeUnit.SECONDS)
+            } catch (e: ExecutionException) {
+                check(e.cause is RejectedExecutionException)
+                rejectedCount++
+            }
         }
 
-        check(controller.admitted.sum() == 2L)
-        check(controller.rejected.sum() == 0L)
-        check(controller.expired.sum() == 1L)
-        check(controller.completed.sum() == 1L)
+        check(rejectedCount == 95)
+        check(controller.completed.sum() == 5L)
+        check(controller.expired.sum() == 0L)
         check(controller.failed.sum() == 0L)
         check(controller.queueSize() == 0)
-        check(executed.get().not())
-
     } finally {
         startLatch.countDown()
+        workLatch.countDown()
+        executor.shutdownNow()
         controller.close()
     }
 }
